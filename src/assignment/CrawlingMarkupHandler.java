@@ -10,59 +10,62 @@ import org.attoparser.simple.AbstractSimpleMarkupHandler;
 /**
  * A markup handler which is called by the Attoparser markup parser as it parses the input;
  * responsible for building the actual web index.
- *
- * For each page it:
- * <ul>
- *   <li>collects the visible text, splits it into words (see {@link WebIndex#splitWords}) and
- *       records the position of every word, adding the page to the index when it ends;</li>
- *   <li>collects the links ({@code <a href>}, {@code <area href>}, {@code <frame src>},
- *       {@code <iframe src>}) that point at HTML pages, for the crawler to visit later.</li>
- * </ul>
- *
- * Text handling: the parser may deliver one piece of text in several chunks, so text is buffered
- * and only split into words when something else happens (a tag, a comment, or the end of the
- * document). Every tag and comment therefore acts as a word separator. Text inside
- * {@code <script>} and {@code <style>} is not shown to the reader, so it is not indexed. HTML
- * entities such as {@code &amp;} or {@code &#39;} are treated as separators, so their names never
- * become words.
  */
+// We use the parser's callbacks to:
+//   - collect the visible text, split it into words, and record each word's position
+//   - collect links so the crawler can visit them later
+//
+// Text can arrive in several chunks, so we buffer it and only split it into words when we hit
+// a block tag (like <p>, <div>, <br>) or the end of the page. Inline tags (like <a>, <b>, <span>)
+// and comments don't split words, same as in a browser:
+//   <p>butter<a></a>fly</p>   -> "butterfly"
+//   <p>butter</p><a>fly</a>   -> "butter", "fly"
+// Text inside <script> and <style> isn't shown on the page, so we skip it.
 public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
 
-    /** Matches HTML character references such as &amp;amp; &amp;nbsp; &amp;#39; &amp;#x27;. */
+    // matches HTML codes like &amp; &nbsp; &#39; so we can blank them out
     private static final Pattern ENTITY = Pattern.compile("&#?[A-Za-z0-9]+;");
 
-    /** File extensions of pages worth crawling. */
+    // tags that start a new line or box on the page, so they separate the words around them.
+    // any other tag (a, b, i, span, font...) is inline and words can run right through it.
+    // script and style aren't here since they're invisible, so "butter<script>..</script>fly" is one word
+    private static final Set<String> BLOCK_ELEMENTS = Set.of(
+            "html", "head", "title", "body", "p", "div", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
+            "ul", "ol", "li", "dl", "dt", "dd", "table", "caption", "thead", "tbody", "tfoot", "tr", "td",
+            "th", "blockquote", "pre", "address", "center", "form", "fieldset", "legend", "select",
+            "option", "textarea", "button", "input", "img", "frame", "frameset", "iframe", "noscript",
+            "header", "footer", "nav", "section", "article", "aside", "main", "figure", "figcaption",
+            "object", "embed");
+
+    // file types we're willing to crawl
     private static final Set<String> HTML_EXTENSIONS = Set.of("html", "htm");
 
-    /** The index being built; holds every page parsed so far. */
+    // the index we're building
     private final WebIndex index = new WebIndex();
 
-    /** Links found since the last call to {@link #newURLs}. */
+    // links found since the crawler last asked
     private List<URL> foundURLs = new ArrayList<>();
 
-    /** URL of the page currently being parsed (used to resolve relative links). */
+    // the page being parsed right now
     private URL currentURL;
 
-    // ---- State for the page currently being parsed (reset at the start of every document) ----
+    // --- stuff for the current page, reset at the start of each page ---
 
-    /** Each word on the current page mapped to the positions at which it appears. */
+    // each word on the page -> the positions it shows up at
     private Map<String, List<Integer>> pageWords = new HashMap<>();
 
-    /** Position that the next word on the current page will get. */
+    // position the next word will get
     private int nextPosition = 0;
 
-    /** Text received but not yet split into words. */
+    // text we've read but haven't split into words yet
     private final StringBuilder textBuffer = new StringBuilder();
 
-    /** True while inside a script or style element, whose text is not indexed. */
+    // true while we're inside <script> or <style>
     private boolean inHiddenElement = false;
 
     public CrawlingMarkupHandler() {}
 
-    /**
-     * Tells the handler which page is about to be parsed. Must be called before each page so that
-     * the page is indexed under the right URL and relative links resolve correctly.
-     */
+    // the crawler calls this before each page so we know its URL
     public void setCurrentURL(URL url) {
         currentURL = url;
     }
@@ -90,6 +93,7 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
     * @param line            the line of the document where parsing starts
     * @param col             the column of the document where parsing starts
     */
+    // new page, so reset everything
     @Override
     public void handleDocumentStart(long startTimeNanos, int line, int col) {
         pageWords = new HashMap<>();
@@ -106,6 +110,7 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
     * @param line            the line of the document where parsing ends
     * @param col             the column of the document where the parsing ends
     */
+    // page finished, so add it to the index
     @Override
     public void handleDocumentEnd(long endTimeNanos, long totalTimeNanos, int line, int col) {
         flushText();
@@ -123,27 +128,25 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
     */
     @Override
     public void handleOpenElement(String elementName, Map<String, String> attributes, int line, int col) {
-        flushText();
+        splitWordsAt(elementName);
         if (isHiddenElement(elementName)) {
             inHiddenElement = true;
         }
         collectLink(elementName, attributes);
     }
 
-    /**
-     * Called for tags with no closing part, such as {@code <img>}, {@code <br/>} or {@code <frame>}.
-     */
+    // a tag with no closing part, like <img>, <br/> or <area>
     @Override
     public void handleStandaloneElement(String elementName, Map<String, String> attributes,
                                         boolean minimized, int line, int col) {
-        flushText();
+        splitWordsAt(elementName);
         collectLink(elementName, attributes);
     }
 
-    /** Called when the parser opens an element the page left out (e.g. a missing tbody). */
+    // a tag the parser added itself because the page left it out
     @Override
     public void handleAutoOpenElement(String elementName, Map<String, String> attributes, int line, int col) {
-        flushText();
+        splitWordsAt(elementName);
     }
 
     /**
@@ -157,22 +160,16 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
         endElement(elementName);
     }
 
-    /** Called when the parser closes an element the page did not close itself. */
+    // a tag the parser closed itself because the page didn't
     @Override
     public void handleAutoCloseElement(String elementName, int line, int col) {
         endElement(elementName);
     }
 
-    /** Called for a closing tag that has no matching opening tag. */
+    // a closing tag with no matching opening tag
     @Override
     public void handleUnmatchedCloseElement(String elementName, int line, int col) {
         endElement(elementName);
-    }
-
-    /** Comments are not indexed, but they do separate the words around them. */
-    @Override
-    public void handleComment(char[] buffer, int offset, int len, int line, int col) {
-        flushText();
     }
 
     /**
@@ -190,24 +187,29 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
         }
     }
 
-    // ------------------------------------------------------------------------------------------
-    // Helpers
-    // ------------------------------------------------------------------------------------------
+    // --- helpers ---
 
-    /** Shared logic for every kind of closing tag. */
+    // same thing for every kind of closing tag
     private void endElement(String elementName) {
-        flushText();
+        splitWordsAt(elementName);
         if (isHiddenElement(elementName)) {
             inHiddenElement = false;
         }
     }
 
-    /** @return true for elements whose text content is never displayed. */
+    // ends the current word if this is a block tag, inline tags leave it alone
+    private void splitWordsAt(String elementName) {
+        if (BLOCK_ELEMENTS.contains(elementName.toLowerCase(Locale.ROOT))) {
+            flushText();
+        }
+    }
+
+    // script and style text never shows up on the page
     private static boolean isHiddenElement(String elementName) {
         return elementName.equalsIgnoreCase("script") || elementName.equalsIgnoreCase("style");
     }
 
-    /** Splits the buffered text into words and records each word's position on the page. */
+    // splits the buffered text into words and records where each one is
     private void flushText() {
         if (textBuffer.length() == 0) {
             return;
@@ -221,7 +223,7 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
         }
     }
 
-    /** If the element is a link to an HTML page, remembers the (absolute) URL it points to. */
+    // if this tag is a link to an HTML page, save the full URL for later
     private void collectLink(String elementName, Map<String, String> attributes) {
         String target;
         if (elementName.equalsIgnoreCase("a") || elementName.equalsIgnoreCase("area")) {
@@ -236,16 +238,17 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
         }
 
         try {
+            // turns relative links like "../x.html" into full URLs
             URL url = normalize(new URL(currentURL, target.trim()));
             if (isCrawlable(url)) {
                 foundURLs.add(url);
             }
         } catch (MalformedURLException e) {
-            // Not a URL we understand (e.g. "javascript:..."); ignore it.
+            // something like "javascript:..." that isn't a real link, ignore it
         }
     }
 
-    /** Looks up an attribute by name, ignoring case (the parser keeps the page's own casing). */
+    // looks up an attribute ignoring case, since pages write HREF, href, Href...
     private static String getAttribute(Map<String, String> attributes, String name) {
         if (attributes == null) {
             return null;
@@ -258,22 +261,15 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
         return null;
     }
 
-    /**
-     * Puts a URL in a standard form so the same page is always written the same way: the
-     * "#fragment" is removed (it only names a spot inside the page), and for local files the
-     * "?query" is removed too, since a file ignores it.
-     */
+    // cleans up a URL so the same page always looks the same:
+    // drops the #section part, and for local files also drops ?query since files ignore it
     public static URL normalize(URL url) throws MalformedURLException {
         String file = url.getProtocol().equals("file") ? url.getPath() : url.getFile();
         return new URL(url.getProtocol(), url.getHost(), url.getPort(), file);
     }
 
-    /**
-     * @return true if the URL is a web or file URL that looks like an HTML page. Images, archives,
-     *         "mailto:" links and so on are skipped. Web URLs without a file extension (like
-     *         "http://host/dir/") are usually pages, so they are kept; for local files they are
-     *         directories, so they are not.
-     */
+    // true if the URL looks like an HTML page we should crawl
+    // (skips images, zips, mailto links, etc.)
     public static boolean isCrawlable(URL url) {
         String protocol = url.getProtocol();
         if (!protocol.equals("http") && !protocol.equals("https") && !protocol.equals("file")) {
@@ -284,6 +280,7 @@ public class CrawlingMarkupHandler extends AbstractSimpleMarkupHandler {
         String lastSegment = path.substring(path.lastIndexOf('/') + 1);
         int dot = lastSegment.lastIndexOf('.');
         if (dot < 0) {
+            // no extension: on the web that's usually a page, but locally it's a folder
             return !protocol.equals("file");
         }
         String extension = lastSegment.substring(dot + 1).toLowerCase(Locale.ROOT);

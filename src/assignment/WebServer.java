@@ -4,6 +4,8 @@ import java.util.*;
 import java.io.*;
 import java.net.*;
 import java.text.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
 
 /**
  * A very ugly and basic implementation of an HTTP web server which provides a search bar and
@@ -18,8 +20,15 @@ public class WebServer {
    * Loads a WebIndex from the default save location.
    */
   public static void main(String[] args) throws Exception {
-    WebQueryEngine wqe = WebQueryEngine.fromIndex(
-        (WebIndex) Index.load("index.db"));
+    WebIndex index;
+    try {
+      index = (WebIndex) Index.load("index.db");
+    } catch (IOException | ClassNotFoundException | ClassCastException e) {
+      System.err.println("Error: could not load index.db - run WebCrawler first. (" + e + ")");
+      System.exit(1);
+      return;
+    }
+    WebQueryEngine wqe = WebQueryEngine.fromIndex(index);
     WebServer server = new WebServer(wqe);
 
     server.serve();
@@ -41,29 +50,38 @@ public class WebServer {
 
     // repeatedly wait for connections, and process
     while (true) {
-      Socket clientSocket = serverSocket.accept();
-
-      BufferedReader in = new BufferedReader(
-          new InputStreamReader(clientSocket.getInputStream()));
-      BufferedWriter out = new BufferedWriter(
-          new OutputStreamWriter(clientSocket.getOutputStream()));
-
-      String s;
-      HttpRequest request = parseRequest(in);
-
-      // The most basic of routing tables
-      switch (request.url) {
-        case "/search":
-          renderSearchResults(out, request.params);
-          break;
-        case "/":
-        default:
-          renderHomepage(out);
+      // the connection always gets closed, and one bad request won't take the server down
+      try (Socket clientSocket = serverSocket.accept()) {
+        clientSocket.setSoTimeout(10000); // don't wait forever on a client that sends nothing
+        respond(clientSocket);
+      } catch (Exception e) {
+        System.err.println("Warning: a request failed (" + e + ")");
       }
-      out.close();
-      in.close();
-      clientSocket.close();
     }
+  }
+
+  // reads one request and sends back the right page
+  private void respond(Socket clientSocket) throws IOException {
+    BufferedReader in = new BufferedReader(
+        new InputStreamReader(clientSocket.getInputStream(), StandardCharsets.UTF_8));
+    BufferedWriter out = new BufferedWriter(
+        new OutputStreamWriter(clientSocket.getOutputStream(), StandardCharsets.UTF_8));
+
+    HttpRequest request = parseRequest(in);
+    if (request == null) {
+      return; // browsers often connect and send nothing, so there's nothing to answer
+    }
+
+    // The most basic of routing tables
+    switch (request.url) {
+      case "/search":
+        renderSearchResults(out, request.params);
+        break;
+      case "/":
+      default:
+        renderHomepage(out);
+    }
+    out.flush();
   }
 
   /**
@@ -117,19 +135,9 @@ public class WebServer {
    */
   private String layoutLogo() {
     try {
-      byte[] byteArray = new byte[5000];
-      FileInputStream fis = new FileInputStream(new File("csboogle.png"));
-      Base64.Encoder enc = Base64.getEncoder();
-
-      // We're assuming that it manages to read all at once
-      int actual_length = fis.read(byteArray);
-
-      byte[] exactByteArray = new byte[actual_length];
-      for (int i = 0; i < actual_length; i++) {
-        exactByteArray[i] = byteArray[i];
-      }
-
-      String base64String = enc.encodeToString(exactByteArray);
+      // reads the whole file and closes it
+      byte[] image = Files.readAllBytes(Paths.get("csboogle.png"));
+      String base64String = Base64.getEncoder().encodeToString(image);
 
       return "<img src='data:image/png;base64," + base64String +
         "' style='display: block; margin:0 auto;'>";
@@ -144,7 +152,14 @@ public class WebServer {
    * It might be better to Encapsulate this within the Page class itself.
    */
   private String layoutPageContent(Page p) {
-    return "<a href='" + p.getURL() + "'>" + p.getURL() + "</a>";
+    String url = escapeHtml(String.valueOf(p.getURL()));
+    return "<a href='" + url + "'>" + url + "</a>";
+  }
+
+  // escapes special HTML characters so a weird URL can't break the page
+  private static String escapeHtml(String text) {
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("'", "&#39;").replace("\"", "&quot;");
   }
 
   /**
@@ -156,8 +171,9 @@ public class WebServer {
       out.write("HTTP/1.0 200 OK\r\n" +
           "Date: Fri, 31 Dec 1999 23:59:59 GMT\r\n" +
           "Server: 314H/0.1\r\n" +
-          "Content-Type: text/html\r\n" +
-          "Content-Length: " + content.length() + "\r\n" +
+          "Content-Type: text/html; charset=utf-8\r\n" +
+          // length has to be in bytes, not characters, or non-English text gets cut off
+          "Content-Length: " + content.getBytes(StandardCharsets.UTF_8).length + "\r\n" +
           "Expires: Sat, 01 Jan 2000 00:59:59 GMT\r\n" +
           "Last-modified: Fri, 09 Aug 1996 14:21:40 GMT\r\n" +
           "\r\n" +
@@ -211,27 +227,24 @@ public class WebServer {
           int idx = cmd[1].indexOf('?');
           if (idx < 0) {
             // There aren't any params
-            url = URLDecoder.decode(cmd[1], "ISO-8859-1");
+            url = decode(cmd[1]);
           } else {
-            url = URLDecoder.decode(cmd[1].substring(0, idx), "ISO-8859-1");
+            url = decode(cmd[1].substring(0, idx));
             String[] prms = cmd[1].substring(idx+1).split("&");
 
             // Store the params in the map
             for (String param: prms) {
-              String[] temp = param.split("=");
-              if (temp.length == 2) {
-                params.put(URLDecoder.decode(temp[0], "ISO-8859-1"),
-                    URLDecoder.decode(temp[1], "ISO-8859-1"));
-              } else if (temp.length == 1 && param.indexOf('=') == param.length()-1) {
-                // Empty string is handled separatedly
-                params.put(URLDecoder.decode(temp[0], "ISO-8859-1"), "");
+              // split at the first = only, so an = typed in the search box is kept
+              int eq = param.indexOf('=');
+              if (eq >= 0) {
+                params.put(decode(param.substring(0, eq)), decode(param.substring(eq + 1)));
               }
             }
           }
 
-          // Read the headers into the map
+          // Read the headers into the map (null means the browser hung up)
           String line = reader.readLine();
-          while (!line.equals("")) {
+          while (line != null && !line.equals("")) {
             idx = line.indexOf(':');
             if (idx >= 0) {
               headers.put(line.substring(0, idx).toLowerCase(),
@@ -249,5 +262,14 @@ public class WebServer {
     }
 
     return new HttpRequest(url, method, headers, params);
+  }
+
+  // decodes %xx stuff from the URL as UTF-8, leaves it alone if it's malformed (like "%zz")
+  private static String decode(String text) {
+    try {
+      return URLDecoder.decode(text, StandardCharsets.UTF_8);
+    } catch (IllegalArgumentException e) {
+      return text;
+    }
   }
 }

@@ -1,2 +1,6 @@
 bin
 .DS_Store
+superspoof/
+rhf/
+Query.java
+out/

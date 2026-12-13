@@ -13,12 +13,13 @@ import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/**
- * Tests for the crawler, index and query engine.
- *
- * The first group crawls a small hand-written web whose answers are known exactly. The last test
- * generates a large random web and checks many random queries against a brute-force answer.
+/*
+ * Any comments and methods here are purely descriptions or suggestions.
+ * This is your test file. Feel free to change this as much as you want.
  */
+// Tests for the crawler, index and query engine.
+// Most tests use a small hand-made website where we know the right answers.
+// The last one makes a big random website and checks random queries against a slow, simple answer.
 public class WebCrawlerTest {
 
     @TempDir
@@ -27,7 +28,9 @@ public class WebCrawlerTest {
     private static WebIndex index;
     private static WebQueryEngine engine;
 
-    /** Writes the small test web to disk and crawls it once for all the tests. */
+    // This will run ONCE before all other tests. It can be useful to setup up
+    // global variables and anything needed for all of the tests.
+    // Here it writes the small test website and crawls it once.
     @BeforeAll
     public static void setupAll() throws IOException {
         write("index.html",
@@ -40,6 +43,7 @@ public class WebCrawlerTest {
                 + "<a href=\"missing.html\">broken link</a> <a href=\"pic.gif\">picture</a> "
                 + "<a href=\"mailto:someone@example.com\">mail</a> "
                 + "<a href=\"http://example.com/elsewhere.html\">outside</a>"
+                + "<map name=\"nav\"><area shape=\"rect\" coords=\"0,0,9,9\" href=\"d.html\"></map>"
                 + "<!-- commentword --></body></html>");
         write("a.html",
                 "<html><body>John Paul George and Ringo. Happiness is a warm puppy. "
@@ -50,20 +54,23 @@ public class WebCrawlerTest {
                 + "<a href=\"../index.html\">home</a> <a href=\"c.html\">c</a></body></html>");
         write("sub/c.html",
                 "<html><body><p>Naughty <b>bear</b>. Wealth without fame.</p></body></html>");
-        write("orphan.html", "<html><body>orphan wealth</body></html>"); // nothing links here
+        write("d.html", "<html><body>Reached only through an image map.</body></html>");
+        write("orphan.html", "<html><body>orphan wealth</body></html>"); // nothing links to this
 
         index = WebCrawler.crawl(List.of(url("index.html")));
         engine = WebQueryEngine.fromIndex(index);
     }
 
-    // ---------------------------------------------------------------- crawler
+    // ===== crawler =====
 
     @Test
     public void testCrawlsExactlyTheLinkedPages() {
-        // Not orphan.html (unlinked), missing.html (broken), pic.gif, mailto or the outside site,
-        // and a.html only once even though it is linked under two spellings.
-        assertEquals(4, index.numPages());
-        assertEquals(Set.of("index.html", "a.html", "b.html", "c.html"), query("(wealth | !wealth)"));
+        // shouldn't include orphan.html, missing.html, pic.gif, the mailto, or the outside site.
+        // a.html is linked two different ways but should only show up once.
+        // d.html is only linked from an image map <area> tag
+        assertEquals(5, index.numPages());
+        assertEquals(Set.of("index.html", "a.html", "b.html", "c.html", "d.html"),
+                query("(wealth | !wealth)"));
     }
 
     @Test
@@ -86,10 +93,45 @@ public class WebCrawlerTest {
         index.save(file);
         WebQueryEngine loaded = WebQueryEngine.fromIndex((WebIndex) Index.load(file));
         assertEquals(engine.query("(wealth & fame)").size(), loaded.query("(wealth & fame)").size());
-        assertEquals(4, ((WebIndex) Index.load(file)).numPages());
+        assertEquals(5, ((WebIndex) Index.load(file)).numPages());
     }
 
-    // ---------------------------------------------------------------- basic queries
+    @Test
+    public void testInlineTagsJoinWordsAndBlockTagsSplitThem(@TempDir Path dir) throws IOException {
+        // each page links to the next so they all get crawled
+        String[] bodies = {
+            "<p>butter<a></a>fly</p>",                  // p0: inline tag -> butterfly
+            "<p>butter</p><a>fly</a>",                  // p1: block tag -> butter, fly
+            "<p>sun<b>flower</b></p>",                  // p2: inline -> sunflower
+            "<p>rain<!-- note -->bow</p>",              // p3: comment -> rainbow
+            "<p>pan<script>var x;</script>cake</p>",    // p4: invisible script -> pancake
+            "<p>moon<br>light</p>",                     // p5: line break -> moon, light
+            "<ul><li>star</li><li>fish</li></ul>",      // p6: list items -> star, fish
+        };
+        for (int i = 0; i < bodies.length; i++) {
+            String next = i + 1 < bodies.length ? "<div><a href=\"p" + (i + 1) + ".html\">next</a></div>" : "";
+            Files.writeString(dir.resolve("p" + i + ".html"), "<html><body>" + bodies[i] + next + "</body></html>");
+        }
+        WebQueryEngine e = WebQueryEngine.fromIndex(
+                WebCrawler.crawl(List.of(dir.resolve("p0.html").toUri().toURL())));
+
+        assertEquals(Set.of("p0.html"), fileNames(e.query("butterfly")));
+        assertEquals(Set.of("p1.html"), fileNames(e.query("butter")));
+        assertEquals(Set.of("p1.html"), fileNames(e.query("fly")));
+        assertEquals(Set.of("p1.html"), fileNames(e.query("\"butter fly\"")));
+
+        assertEquals(Set.of("p2.html"), fileNames(e.query("sunflower")));
+        assertEquals(Set.of("p3.html"), fileNames(e.query("rainbow")));
+        assertEquals(Set.of("p4.html"), fileNames(e.query("pancake")));
+        assertEquals(Set.of(), fileNames(e.query("(sun | flower | rain | bow | pan | cake | x)")));
+
+        assertEquals(Set.of("p5.html"), fileNames(e.query("(moon & light)")));
+        assertEquals(Set.of(), fileNames(e.query("moonlight")));
+        assertEquals(Set.of("p6.html"), fileNames(e.query("(star & fish)")));
+        assertEquals(Set.of(), fileNames(e.query("starfish")));
+    }
+
+    // ===== queries =====
 
     @Test
     public void testSingleWordIsCaseInsensitive() {
@@ -108,10 +150,13 @@ public class WebCrawlerTest {
 
     @Test
     public void testNegation() {
-        assertEquals(Set.of("a.html"), query("!wealth"));
+        assertEquals(Set.of("a.html", "d.html"), query("!wealth"));
         assertEquals(Set.of("b.html"), query("(wealth & !fame)"));
-        assertEquals(Set.of("a.html", "b.html"), query("(!fame | snufflelupagus)"));
-        assertEquals(Set.of("a.html"), query("!(wealth | naughty)")); // negating a whole query
+        assertEquals(Set.of("a.html", "b.html", "d.html"), query("(!fame | snufflelupagus)"));
+        assertEquals(Set.of("a.html", "d.html"), query("!(wealth | naughty)")); // negating a whole group
+        assertEquals(query("wealth"), query("!!wealth"));    // two !'s cancel out
+        assertEquals(query("wealth"), query("!(!wealth)"));
+        assertEquals(query("!wealth"), query("!!!wealth"));
     }
 
     @Test
@@ -119,8 +164,8 @@ public class WebCrawlerTest {
         assertEquals(Set.of("a.html"), query("\"john paul george\""));
         assertEquals(Set.of("b.html"), query("\"john george paul\""));
         assertEquals(Set.of("a.html"), query("\"PAUL george\""));
-        assertEquals(Set.of("c.html"), query("\"naughty bear\""));        // across a <b> tag
-        assertEquals(Set.of("b.html"), query("\"paul snufflelupagus\"")); // across paragraphs
+        assertEquals(Set.of("c.html"), query("\"naughty bear\""));        // works across a <b> tag
+        assertEquals(Set.of("b.html"), query("\"paul snufflelupagus\"")); // and across paragraphs
         assertEquals(Set.of(), query("\"george john\""));
         assertEquals(Set.of("b.html"), query("(\"john george\" & wealth)"));
     }
@@ -134,9 +179,23 @@ public class WebCrawlerTest {
     }
 
     @Test
-    public void testPunctuationInsideWords() {
-        assertEquals(Set.of("a.html"), query("don't"));  // searched as the phrase "don t"
-        assertEquals(Set.of("a.html"), query("panic!"));
+    public void testPunctuationSeparatesQueryWords() {
+        // punctuation splits words like it does in page text, and the parts get ANDed
+        assertEquals(query("(don & t)"), query("don't"));
+        assertEquals(Set.of("a.html", "b.html"), query("john-paul"));
+        assertEquals(Set.of("a.html", "b.html"), query("john,paul"));
+        assertEquals(query("wealth"), query("wealth -"));  // punctuation alone is ignored
+        assertEquals(Set.of(), query("panic!"));          // ! is always an operator
+        assertEquals(Set.of("b.html"), query("john!ringo")); // so this means john & !ringo
+    }
+
+    @Test
+    public void testExtremeQueriesDoNotCrash() {
+        String deep = "(".repeat(5000) + "wealth" + ")".repeat(5000);
+        assertDoesNotThrow(() -> engine.query(deep));
+        assertEquals(query("wealth"), query("!".repeat(20000) + "wealth")); // even number of !'s
+        assertEquals(query("!wealth"), query("!".repeat(20001) + "wealth"));
+        assertDoesNotThrow(() -> engine.query("wealth ".repeat(20000)));
     }
 
     @Test
@@ -153,12 +212,10 @@ public class WebCrawlerTest {
         }
     }
 
-    // ---------------------------------------------------------------- random web
+    // ===== random website =====
 
-    /**
-     * Generates a random web, crawls it, and checks random queries of every kind against answers
-     * computed directly from the words written into each page.
-     */
+    // makes a random website, crawls it, and checks random queries against answers
+    // worked out directly from the words we wrote into each page
     @Test
     public void testRandomWebMatchesBruteForce(@TempDir Path dir) throws IOException {
         Random random = new Random(314);
@@ -180,7 +237,7 @@ public class WebCrawlerTest {
                 }
             }
             html.append("</p>");
-            // A chain link keeps every page reachable; extra random links make cycles.
+            // linking each page to the next keeps them all reachable, extra random links make loops
             html.append("<a href=\"p").append((i + 1) % numPages).append(".html\">next</a>");
             for (int l = 0; l < 3; l++) {
                 html.append("<a href=\"p").append(random.nextInt(numPages)).append(".html\">x</a>");
@@ -229,9 +286,9 @@ public class WebCrawlerTest {
         }
     }
 
-    // ---------------------------------------------------------------- helpers
+    // ===== helpers =====
 
-    /** Runs a query on the small test web and returns the file names of the results. */
+    // runs a query on the small test website and returns the file names of the results
     private static Set<String> query(String q) {
         return fileNames(engine.query(q));
     }

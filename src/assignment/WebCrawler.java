@@ -11,13 +11,13 @@ import org.attoparser.config.ParseConfiguration;
 /**
  * The entry-point for WebCrawler; takes in a list of URLs to start crawling from and saves an index
  * to index.db.
- *
- * The crawl is a breadth-first search over the link graph. Every URL is visited at most once, and
- * only URLs on the same protocol and host as one of the starting URLs are followed, so a crawl of a
- * local copy of a site never wanders off onto the real web. A page that cannot be read (for
- * example a broken link) is skipped without stopping the crawl.
  */
+// Follows links breadth-first. Each page is visited once, and we only follow links on
+// the same site we started on, so we never wander off onto the real internet.
 public class WebCrawler {
+
+    // how long to wait on a slow web server before giving up on a page
+    private static final int TIMEOUT_MILLIS = 10_000;
 
     /**
     * The WebCrawler's main method starts crawling a set of pages.  You can change this method as
@@ -53,18 +53,15 @@ public class WebCrawler {
         }
     }
 
-    /**
-     * Crawls every page reachable from the given starting URLs and returns the resulting index.
-     *
-     * @param seeds the URLs to start crawling from
-     * @return an index of every page that was successfully read
-     */
+    // crawls everything reachable from the seeds and returns the index
+    // (separate from main so tests can crawl without writing index.db)
     public static WebIndex crawl(List<URL> seeds) throws MalformedURLException {
+        // Create a parser from the attoparser library, and our handler for markup.
         ISimpleMarkupParser parser = new SimpleMarkupParser(ParseConfiguration.htmlConfiguration());
         CrawlingMarkupHandler handler = new CrawlingMarkupHandler();
 
         Queue<URL> remaining = new ArrayDeque<>();
-        Set<String> visited = new HashSet<>();   // every URL ever added to the queue
+        Set<String> visited = new HashSet<>();   // every URL we've ever queued
         Set<String> allowedSites = new HashSet<>();
 
         for (URL seed : seeds) {
@@ -75,21 +72,20 @@ public class WebCrawler {
             }
         }
 
-        int failures = 0;
+        // Try to start crawling, adding new URLS as we see them.
         while (!remaining.isEmpty()) {
             URL url = remaining.poll();
             handler.setCurrentURL(url);
 
-            try (Reader reader = new BufferedReader(
-                    new InputStreamReader(url.openStream(), StandardCharsets.UTF_8))) {
+            try (Reader reader = open(url)) {
+                // Parse the next URL's page
                 parser.parse(reader, handler);
             } catch (Exception e) {
-                // Broken link or unreadable page: skip it. (A page that fails part-way through is
-                // not added to the index, because its document-end callback never runs.)
-                failures++;
+                // broken link or unreadable page, just skip it and keep going
+                System.err.println("Warning: skipped " + url + " (" + e.getMessage() + ")");
             }
 
-            // Queue every link we have not seen before that stays within the allowed sites.
+            // Add any new URLs (only ones on our site that we haven't seen yet)
             for (URL link : handler.newURLs()) {
                 if (allowedSites.contains(siteOf(link)) && visited.add(link.toString())) {
                     remaining.add(link);
@@ -97,13 +93,19 @@ public class WebCrawler {
             }
         }
 
-        if (failures > 0) {
-            System.err.printf("Warning: %d page(s) could not be read and were skipped.%n", failures);
-        }
         return (WebIndex) handler.getIndex();
     }
 
-    /** @return the protocol and host of a URL, e.g. "http://example.com" or "file://". */
+    // opens a page as UTF-8 text, with timeouts so a dead server can't hang the crawl
+    private static Reader open(URL url) throws IOException {
+        URLConnection connection = url.openConnection();
+        connection.setConnectTimeout(TIMEOUT_MILLIS);
+        connection.setReadTimeout(TIMEOUT_MILLIS);
+        return new BufferedReader(
+                new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8));
+    }
+
+    // protocol + host, like "http://example.com" or "file://"
     private static String siteOf(URL url) {
         return url.getProtocol() + "://" + url.getHost().toLowerCase(Locale.ROOT);
     }

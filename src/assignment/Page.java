@@ -23,10 +23,8 @@ public class Page {
      */
     public URL getURL() { return url; }
 
-    /**
-     * Two pages are equal if their URLs are textually equal. (URL.equals is avoided on purpose: it
-     * may perform DNS lookups and treats some different URLs as equal.)
-     */
+    // two pages are equal if their URLs match as text
+    // (URL.equals can do network lookups, so we avoid it)
     @Override
     public boolean equals(Object other) {
         if (this == other) {
